@@ -9,9 +9,13 @@
 # entrypoint itself performs real verification work, not just a copy):
 # before copying, main() parses the PNG header and verifies the signature,
 # the IHDR dimensions (must be exactly 1024x1024) and the file size
-# (must be > 0 and < 1 MiB); after copying it re-hashes both files and
-# reports the size, dimensions and sha256 of the output. Any mismatch
-# raises RuntimeError instead of silently writing a bad image.
+# (must be > 0 and < 1 MiB); it then walks the whole chunk structure and
+# verifies every chunk CRC, requires at least one IDAT chunk and a final
+# IEND chunk, so a truncated or corrupted image is rejected instead of
+# silently copied. After copying it re-hashes both files and reports the
+# size, dimensions and sha256 of the output. Any mismatch raises
+# RuntimeError instead of silently writing a bad image.
+import binascii
 import hashlib
 import os
 import shutil
@@ -33,6 +37,37 @@ def read_png_header(path):
         raise RuntimeError("entry.png has no valid IHDR chunk")
     width, height = struct.unpack(">II", head[16:24])
     return width, height
+
+
+def verify_png_complete(path):
+    """Walk the PNG chunk structure: verify every chunk CRC, require
+    at least one IDAT chunk (real image data) and a final IEND chunk,
+    so a truncated or corrupted file is rejected before copying."""
+    with open(path, "rb") as f:
+        data = f.read()
+    pos = 8  # skip the PNG signature
+    seen_idat = False
+    last_type = None
+    while pos + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[pos:pos + 8])
+        end = pos + 8 + length + 4
+        if end > len(data):
+            raise RuntimeError(
+                "entry.png is truncated (chunk %r overruns the file)" % chunk_type
+            )
+        crc_stored, = struct.unpack(">I", data[end - 4:end])
+        crc_actual = binascii.crc32(chunk_type)
+        crc_actual = binascii.crc32(data[pos + 8:end - 4], crc_actual)
+        if crc_actual != crc_stored:
+            raise RuntimeError("entry.png has a bad CRC in chunk %r" % chunk_type)
+        if chunk_type == b"IDAT":
+            seen_idat = True
+        last_type = chunk_type
+        pos = end
+    if not seen_idat:
+        raise RuntimeError("entry.png has no IDAT chunk (no image data)")
+    if last_type != b"IEND":
+        raise RuntimeError("entry.png does not end with an IEND chunk")
 
 
 def sha256_of(path):
@@ -57,6 +92,7 @@ def main():
             "entry.png is %dx%d, expected %dx%d"
             % (width, height, EXPECTED_W, EXPECTED_H)
         )
+    verify_png_complete(src)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     dst = os.path.join(out_dir, "entry.png")
